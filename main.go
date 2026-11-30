@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jesseduffield/gocui"
+	"golang.org/x/term"
 )
 
 type session struct {
@@ -221,22 +222,148 @@ func tmux(args ...string) (string, error) {
 }
 
 type pane struct {
-	id, session, title string
-	running            bool
+	id, session, cwd, title string
+	running                 bool
+}
+
+func (p pane) number() string { return strings.TrimPrefix(p.id, "%") }
+
+func (p pane) name() string {
+	rest, dir := strings.TrimPrefix(p.title, "π - "), filepath.Base(p.cwd)
+	if rest == dir {
+		return ""
+	}
+	return strings.TrimSuffix(rest, " - "+dir)
 }
 
 func paneTitle(name, cwd string) string { return "π - " + name + " - " + filepath.Base(cwd) }
 
 func piPanes() []pane {
-	out, _ := tmux("list-panes", "-a", "-F", "#{pane_id}\t#{session_id}\t#{pane_current_command}\t#{pane_title}")
+	out, _ := tmux("list-panes", "-a", "-F", "#{pane_id}\t#{session_id}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}")
 	var panes []pane
 	for _, line := range strings.Split(out, "\n") {
-		f := strings.SplitN(line, "\t", 4)
-		if len(f) == 4 && strings.HasPrefix(f[3], "π - ") && !slices.Contains([]string{"fish", "zsh", "bash", "sh"}, strings.TrimPrefix(f[2], "-")) {
-			panes = append(panes, pane{id: f[0], session: f[1], title: tidy(f[3])})
+		f := strings.SplitN(line, "\t", 5)
+		if len(f) == 5 && strings.HasPrefix(f[4], "π - ") && !slices.Contains([]string{"fish", "zsh", "bash", "sh"}, strings.TrimPrefix(f[2], "-")) {
+			panes = append(panes, pane{id: f[0], session: f[1], cwd: f[3], title: tidy(f[4])})
 		}
 	}
 	return panes
+}
+
+func goTo(p pane) error {
+	if os.Getenv("TMUX") != "" {
+		if out, err := tmux("switch-client", "-t", p.id); err != nil {
+			return errors.New(cmp.Or(out, err.Error()))
+		}
+		return nil
+	}
+	tmux("select-window", "-t", p.id)
+	tmux("select-pane", "-t", p.id)
+	cmd := exec.Command("tmux", "attach-session", "-t", p.session)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
+func resolve(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	return path
+}
+
+func written(panes []pane, sessions []*session) map[string]string {
+	names, ages := map[*session]string{}, map[string]string{}
+	for _, p := range panes {
+		ages[p.id] = "-"
+		for _, s := range sessions {
+			if p.name() == "" || s.cwd != p.cwd {
+				continue
+			}
+			if _, seen := names[s]; !seen {
+				names[s] = tidy(scan(s.file, nil))
+			}
+			if names[s] == p.name() {
+				ages[p.id] = age(s.mod)
+				break
+			}
+		}
+	}
+	return ages
+}
+
+func listing(panes []pane, ages map[string]string, all bool) []string {
+	slices.SortFunc(panes, func(a, b pane) int {
+		na, _ := strconv.Atoi(a.number())
+		nb, _ := strconv.Atoi(b.number())
+		return cmp.Compare(na, nb)
+	})
+	var rows []string
+	for _, p := range panes {
+		row := []string{p.number(), ages[p.id]}
+		if all {
+			row = append(row, filepath.Base(p.cwd))
+		}
+		rows = append(rows, strings.Join(append(row, cmp.Or(p.name(), "(unnamed)")), "\t"))
+	}
+	return rows
+}
+
+func table(rows []string, width int, theme map[string]colour) []string {
+	var widths []int
+	cells := make([][]string, len(rows))
+	for i, row := range rows {
+		cells[i] = strings.Split(row, "\t")
+		for j, cell := range cells[i][:len(cells[i])-1] {
+			if j == len(widths) {
+				widths = append(widths, 0)
+			}
+			widths[j] = max(widths[j], utf8.RuneCountInString(cell))
+		}
+	}
+	var lines []string
+	for _, f := range cells {
+		line, room := "", width
+		for j, cell := range f[:len(f)-1] {
+			line += theme[[]string{"accent", "age", "project"}[j]].paint(fmt.Sprintf("%-*s", widths[j], cell)) + "  "
+			room -= widths[j] + 2
+		}
+		title := []rune(f[len(f)-1])
+		if len(title) > room && room > 0 {
+			title = append(title[:room-1], '…')
+		}
+		lines = append(lines, line+string(title))
+	}
+	return lines
+}
+
+func cli(args []string, root string) error {
+	panes := piPanes()
+	if args[0] == "ls" {
+		all := slices.Contains(args[1:], "-a")
+		if wd, _ := os.Getwd(); !all {
+			panes = slices.DeleteFunc(panes, func(p pane) bool { return resolve(p.cwd) != resolve(wd) })
+		}
+		rows := listing(panes, written(panes, discover(root)), all)
+		if width, _, err := term.GetSize(int(os.Stdout.Fd())); err == nil {
+			theme, err := loadTheme(themePath())
+			if err != nil {
+				return err
+			}
+			rows = table(rows, width, theme)
+		}
+		for _, row := range rows {
+			fmt.Println(row)
+		}
+		return nil
+	}
+	if _, err := strconv.Atoi(args[0]); err != nil || len(args) > 1 {
+		return errors.New("usage: lzp [ls [-a] | <number>]")
+	}
+	i := slices.IndexFunc(panes, func(p pane) bool { return p.number() == args[0] })
+	if i < 0 {
+		return fmt.Errorf("no open Pi session numbered %s; see lzp ls -a", args[0])
+	}
+	return goTo(panes[i])
 }
 
 type indexed struct {
@@ -608,22 +735,13 @@ func (a *app) jump() {
 	var err error
 	if !open {
 		err = a.resume(s)
-	} else if os.Getenv("TMUX") != "" {
-
-		var out string
-		if out, err = tmux("switch-client", "-t", at.id); err != nil {
-			err = errors.New(cmp.Or(out, err.Error()))
-		}
-		a.done = a.popup && err == nil
 	} else {
-
-		tmux("select-window", "-t", at.id)
-		tmux("select-pane", "-t", at.id)
-		a.g.Suspend()
-		cmd := exec.Command("tmux", "attach-session", "-t", at.session)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		err = cmd.Run()
-		a.g.Resume()
+		if os.Getenv("TMUX") == "" {
+			a.g.Suspend()
+			defer a.g.Resume()
+		}
+		err = goTo(at)
+		a.done = a.popup && err == nil
 	}
 	if err != nil {
 		a.err = tidy(err.Error())
@@ -777,6 +895,12 @@ func main() {
 		fail(errors.New("tmux must be on PATH"))
 	}
 	root, _ := filepath.Abs(cmp.Or(*dir, sessionsDir()))
+	if flag.NArg() > 0 {
+		if err := cli(flag.Args(), root); err != nil {
+			fail(err)
+		}
+		return
+	}
 	theme, err := loadTheme(themePath())
 	if err != nil {
 		fail(err)

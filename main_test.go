@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -103,6 +104,39 @@ func TestResumeFromShellHandsThePaneToPi(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	if err := (&app{}).resume(&session{cwd: bin}); err == nil {
 		t.Error("Pi missing from PATH should be reported")
+	}
+}
+
+func TestListing(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Base(dir)
+	panes := []pane{
+		{id: "%12", cwd: "/other/api", title: "π - Fix login - api"},
+		{id: "%3", cwd: dir, title: "π - " + base},
+		{id: "%7", cwd: dir, title: "π - Add a CLI - " + base},
+	}
+	root := t.TempDir()
+	older, newer := filepath.Join(root, "older.jsonl"), filepath.Join(root, "newer.jsonl")
+	writeSession(t, older, "/other/api", "a", `{"type":"session_info","name":"Fix login"}`)
+	writeSession(t, newer, "/other/api", "b", `{"type":"session_info","name":"Something else"}`)
+	os.Chtimes(older, time.Now().Add(-2*time.Hour), time.Now().Add(-2*time.Hour))
+	ages := written(panes, discover(root))
+	if ages["%12"] != "2h" || ages["%3"] != "-" || ages["%7"] != "-" {
+		t.Errorf("written = %v", ages)
+	}
+
+	if got := strings.Join(listing(panes[:2], ages, false), "|"); got != "3\t-\t(unnamed)|12\t2h\tFix login" {
+		t.Errorf("ls = %q", got)
+	}
+	if got := strings.Join(listing(panes, ages, true), "|"); got != "3\t-\t"+base+"\t(unnamed)|7\t-\t"+base+"\tAdd a CLI|12\t2h\tapi\tFix login" {
+		t.Errorf("ls -a = %q", got)
+	}
+
+	theme, _ := loadTheme("")
+	lines := table([]string{"2\t3m\tlzp\tA long title here", "16\tnow\t.config\tShort"}, 25, theme)
+	plain := regexp.MustCompile(`\x1b\[[0-9;]*m`).ReplaceAllString(strings.Join(lines, "|"), "")
+	if plain != "2   3m   lzp      A long…|16  now  .config  Short" || !strings.Contains(lines[0], theme["project"].sgr) {
+		t.Errorf("table = %q", plain)
 	}
 }
 
